@@ -182,6 +182,10 @@ class LoginService : Service() {
                             markOk("Connected")
                             backoff = 5
                         }
+                        Portal.Result.ALREADY -> {
+                            markOk("Connected (already logged in)")
+                            backoff = 5
+                        }
                         Portal.Result.BADCREDS -> {
                             setStatus("Wrong username/password", State.RED)
                             State.needSetup = true
@@ -195,7 +199,7 @@ class LoginService : Service() {
                             continue
                         }
                         Portal.Result.ERROR -> {
-                            setStatus("Portal not reachable – retry in ${backoff}s", State.RED)
+                            setStatus("Portal not reachable (${p.lastError}) – retry in ${backoff}s", State.RED)
                             waitFor(backoff * 1000L)
                             backoff = minOf(backoff * 2, 120)
                             continue

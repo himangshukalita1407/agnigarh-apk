@@ -27,10 +27,11 @@ import javax.net.ssl.X509TrustManager
  */
 class Portal(private val ctx: Context, private val cfg: Config) {
 
-    enum class Result { OK, BADCREDS, ERROR, NOWIFI }
+    enum class Result { OK, ALREADY, BADCREDS, ERROR, NOWIFI }
 
     var keepaliveUrl: String? = null
     var lastRefresh = 0L            // System.currentTimeMillis() of last login/refresh
+    @Volatile var lastError = ""   // short reason shown in the app when something fails
 
     private val cookies = CookieManager(null, CookiePolicy.ACCEPT_ALL)
 
@@ -103,23 +104,47 @@ class Portal(private val ctx: Context, private val cfg: Config) {
         false
     }
 
+    private fun redirectTarget(html: String): String? =
+        REDIRECT.find(html)?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }
+
     private fun getLoginPage(): Pair<String, Form>? {
-        for (url in listOf(CHECK_URL, cfg.portalUrl)) {
+        val reasons = mutableListOf<String>()
+        for (url in PROBE_URLS + cfg.portalUrl) {
             var r = try { request(url) } catch (e: Exception) {
-                Log.i(TAG, "Fetch $url failed: $e"); continue
+                Log.i(TAG, "Fetch $url failed: $e")
+                reasons += "${URL(url).host}: ${e.javaClass.simpleName} ${e.message ?: ""}".trim()
+                continue
             }
-            val js = JS_REDIRECT.find(r.text)
-            if (js != null && findLoginForm(r.text) == null) {
-                r = try { request(URL(URL(r.url), js.groupValues[1]).toString()) } catch (e: Exception) { continue }
+            // Follow up to 3 JavaScript / meta-refresh redirects (FortiGate uses these)
+            var hops = 0
+            while (findLoginForm(r.text) == null && hops < 3) {
+                val t = redirectTarget(r.text) ?: break
+                r = try { request(URL(URL(r.url), t).toString()) } catch (e: Exception) {
+                    reasons += "${URL(url).host} → redirect: ${e.javaClass.simpleName}"; break
+                }
+                hops++
             }
             findLoginForm(r.text)?.let { return r.url to it }
+            reasons += "${URL(url).host}: HTTP ${r.code}, no login form"
         }
+        lastError = reasons.lastOrNull() ?: "unknown"
+        Log.w(TAG, "Login page not found: $reasons")
         return null
     }
 
     fun login(): Result {
         if (wifiNetwork() == null) return Result.NOWIFI
-        val (pageUrl, form) = getLoginPage() ?: return Result.ERROR
+        val page = getLoginPage()
+        if (page == null) {
+            // No login page but internet works = already logged in (e.g. from a browser).
+            if (online()) {
+                keepaliveUrl = null
+                lastRefresh = System.currentTimeMillis()
+                return Result.ALREADY
+            }
+            return Result.ERROR
+        }
+        val (pageUrl, form) = page
         val data = LinkedHashMap<String, String>()
         for (i in form.inputs) {
             val name = i["name"] ?: continue
@@ -133,7 +158,9 @@ class Portal(private val ctx: Context, private val cfg: Config) {
         }
         val action = URL(URL(pageUrl), form.action.ifEmpty { pageUrl }).toString()
         val r = try { request(action, post = data, timeoutMs = 15_000) } catch (e: Exception) {
-            Log.w(TAG, "Login POST failed: $e"); return Result.ERROR
+            Log.w(TAG, "Login POST failed: $e")
+            lastError = "login submit: ${e.javaClass.simpleName} ${e.message ?: ""}".trim()
+            return Result.ERROR
         }
         val m = KEEPALIVE.find(r.text) ?: KEEPALIVE.find(r.url)
         if (m != null) {
@@ -147,11 +174,12 @@ class Portal(private val ctx: Context, private val cfg: Config) {
             lastRefresh = System.currentTimeMillis()
             return Result.OK
         }
+        lastError = "portal answered HTTP ${r.code} without a session token"
         return Result.ERROR
     }
 
     fun refresh(): Boolean {
-        val ka = keepaliveUrl ?: return login() == Result.OK
+        val ka = keepaliveUrl ?: return login().let { it == Result.OK || it == Result.ALREADY }
         try {
             val r = request(ka)
             if (r.ok && findLoginForm(r.text) == null) {
@@ -161,7 +189,7 @@ class Portal(private val ctx: Context, private val cfg: Config) {
         } catch (e: Exception) {
             Log.i(TAG, "Keepalive failed: $e")
         }
-        return login() == Result.OK
+        return login().let { it == Result.OK || it == Result.ALREADY }
     }
 
     /** FortiGate logout uses the same token as keepalive, at /logout?<token>. */
@@ -178,10 +206,21 @@ class Portal(private val ctx: Context, private val cfg: Config) {
     companion object {
         private const val TAG = "AgnigarhPortal"
         const val CHECK_URL = "http://connectivitycheck.gstatic.com/generate_204"
+        /** Plain-http pages the firewall intercepts and redirects to the login page. */
+        private val PROBE_URLS = listOf(
+            CHECK_URL,
+            "http://www.msftconnecttest.com/redirect",
+            "http://neverssl.com/"
+        )
         private const val UA = "Mozilla/5.0 (Linux; Android) AgnigarhLogin"
 
         private val KEEPALIVE = Regex("""(https?://[^"'\s<>]+/keepalive\?[^"'\s<>]*)""", RegexOption.IGNORE_CASE)
-        private val JS_REDIRECT = Regex("""window\.location\s*=\s*["']([^"']+)["']""")
+        private val REDIRECT = Regex(
+            """(?:window\.|document\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']""" +
+                """|location\.replace\(\s*["']([^"']+)["']""" +
+                """|http-equiv=["']?refresh["']?[^>]*?url=['"]?([^"'>\s]+)""",
+            RegexOption.IGNORE_CASE
+        )
         private val BAD = Regex("fail|invalid|incorrect", RegexOption.IGNORE_CASE)
         private val FORM_RE = Regex(
             """<form\b([^>]*)>(.*?)(?:</form>|$)""",
